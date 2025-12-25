@@ -256,3 +256,242 @@ int solve_uls_form1(unsigned int n, int *d, int *f, int *p, int *h) {
     free(ia); free(ja); free(ar);
     return 1;
 }
+
+
+// ---------------------------------------------------------------------------
+// Question 1.3.2 : (Formulation 2 of ULS) using GLPK C API
+//      - vars: z_ik (>=0) for 0 <= i <= k <= n-1
+//      - vars: y_i (binary) for i=0..n-1
+//      - demand constraints: for each period k, sum_{i=0}^{k} z_ik = d_k
+//      - linking constraints: for each period i, sum_{k=i}^{n-1} z_ik <= M_i * y_i
+//          where M_i = sum_{k=i}^{n-1} d_k
+//      - objective: sum_i f_i*y_i + sum_i sum_{k>=i} (p_i + sum_{t=i}^{k-1} h_t) * z_ik
+
+int solve_uls_form2(unsigned int n, int *d, int *f, int *p, int *h) {
+    if (n == 0) {
+        printf("Empty instance (n==0)\n");
+        return 0;
+    }
+
+    glp_prob *m = glp_create_prob();
+    glp_set_prob_name(m, "ULS_form2");
+    glp_set_obj_dir(m, GLP_MIN);
+
+    // CALCULATE NUMBER OF VARIABLES AND CONSTRAINTS
+    
+    // Variables:
+    // - y_i for i=0..n-1: n binary variables
+    // - z_ik for 0 <= i <= k <= n-1: n*(n+1)/2 continuous variables
+    unsigned int n_y = n;
+    unsigned int n_z = n * (n + 1) / 2;
+    unsigned int total_vars = n_y + n_z;
+    
+    // Constraints:
+    // - Demand constraints: n constraints (one per period k)
+    // - Linking constraints: n constraints (one per period i)
+    unsigned int n_demand_constr = n;
+    unsigned int n_linking_constr = n;
+    unsigned int total_constr = n_demand_constr + n_linking_constr;
+    
+    printf("Creating model with %u variables and %u constraints\n", 
+           total_vars, total_constr);
+    
+    // CREATE ROWS (CONSTRAINTS)
+    glp_add_rows(m, total_constr);
+    
+    // Demand constraints: for each k, sum_{i=0}^k z_ik = d_k
+    for (unsigned int k = 0; k < n; k++) {
+        int row = (int)k + 1; // 1-based indexing
+        char name[32];
+        snprintf(name, sizeof(name), "demand_%u", k);
+        glp_set_row_name(m, row, name);
+        glp_set_row_bnds(m, row, GLP_FX, (double)d[k], (double)d[k]);
+    }
+    
+    // Linking constraints: for each i, sum_{k=i}^{n-1} z_ik <= M_i * y_i
+    for (unsigned int i = 0; i < n; i++) {
+        int row = (int)n + (int)i + 1; // After demand constraints
+        char name[32];
+        snprintf(name, sizeof(name), "link_%u", i);
+        glp_set_row_name(m, row, name);
+        glp_set_row_bnds(m, row, GLP_UP, 0.0, 0.0); // <= 0
+    }
+    
+    // CREATE COLUMNS (VARIABLES)
+    glp_add_cols(m, total_vars);
+    
+    // y_i variables (binary, indices 0..n-1)
+    for (unsigned int i = 0; i < n; i++) {
+        int col = (int)i + 1; // 1-based indexing
+        char name[32];
+        snprintf(name, sizeof(name), "y_%u", i);
+        glp_set_col_name(m, col, name);
+        glp_set_col_kind(m, col, GLP_BV); // Binary variable
+        glp_set_obj_coef(m, col, (double)f[i]); // Objective coefficient = f_i
+        // No need to set bounds for binary variables (GLP_BV implies 0..1)
+    }
+    
+    // z_ik variables (continuous, indices n..total_vars-1)
+    // We need a mapping from (i,k) pair to column index
+    unsigned int z_index = n; // Start after y variables
+    for (unsigned int i = 0; i < n; i++) {
+        for (unsigned int k = i; k < n; k++) {
+            int col = (int)z_index + 1; // 1-based indexing
+            char name[32];
+            snprintf(name, sizeof(name), "z_%u_%u", i, k);
+            glp_set_col_name(m, col, name);
+            glp_set_col_bnds(m, col, GLP_LO, 0.0, 0.0); // >= 0
+            glp_set_col_kind(m, col, GLP_CV); // Continuous variable
+            
+            // Calculate objective coefficient: p_i + sum_{t=i}^{k-1} h_t
+            double coeff = (double)p[i];
+            for (unsigned int t = i; t < k; t++) {
+                coeff += (double)h[t];
+            }
+            glp_set_obj_coef(m, col, coeff);
+            
+            z_index++;
+        }
+    }
+    
+    // BUILD CONSTRAINT MATRIX
+    
+    // Calculate total non-zero elements:
+    // - Demand constraints: each constraint for period k has (k+1) non-zero coefficients
+    //   (one for each z_ik with i=0..k)
+    // - Linking constraints: each constraint for period i has (n-i) non-zero coefficients
+    //   (one for each z_ik with k=i..n-1) plus 1 for y_i
+    int total_nz = 0;
+    for (unsigned int k = 0; k < n; k++) {
+        total_nz += (k + 1); // Demand constraints
+    }
+    for (unsigned int i = 0; i < n; i++) {
+        total_nz += (n - i) + 1; // Linking constraints
+    }
+    
+    // Allocate matrix arrays (1-based indexing)
+    int *ia = (int*)malloc((total_nz + 1) * sizeof(int));
+    int *ja = (int*)malloc((total_nz + 1) * sizeof(int));
+    double *ar = (double*)malloc((total_nz + 1) * sizeof(double));
+    if (!ia || !ja || !ar) {
+        fprintf(stderr, "Memory allocation failed for matrix storage\n");
+        glp_delete_prob(m);
+        free(ia); free(ja); free(ar);
+        return 0;
+    }
+    
+    int idx = 1; // Current position in matrix arrays (1-based)
+    
+    // Add demand constraints: sum_{i=0}^k z_ik = d_k
+    for (unsigned int k = 0; k < n; k++) {
+        int row = (int)k + 1; // 1-based row index for demand constraint k
+        
+        // For each i from 0 to k, add coefficient for z_ik
+        for (unsigned int i = 0; i <= k; i++) {
+            // Find column index for z_ik
+            unsigned int col_index = n; // Start after y variables
+            
+            // Count z variables before z_ik
+            for (unsigned int ii = 0; ii < i; ii++) {
+                col_index += (n - ii); // Add all z_{ii,k} for ii < i
+            }
+            // Add offset for k within block for this i
+            col_index += (k - i);
+            
+            ia[idx] = row;
+            ja[idx] = (int)col_index + 1; // Convert to 1-based
+            ar[idx] = 1.0; // Coefficient = 1
+            idx++;
+        }
+    }
+    
+    // Add linking constraints: sum_{k=i}^{n-1} z_ik - M_i*y_i <= 0
+    for (unsigned int i = 0; i < n; i++) {
+        int row = (int)n + (int)i + 1; // 1-based row index for linking constraint i
+        
+        // Calculate M_i = sum_{k=i}^{n-1} d_k
+        double M_i = 0.0;
+        for (unsigned int k = i; k < n; k++) {
+            M_i += (double)d[k];
+        }
+        
+        // Add coefficients for z_ik (k = i..n-1)
+        for (unsigned int k = i; k < n; k++) {
+            // Find column index for z_ik
+            unsigned int col_index = n; // Start after y variables
+            
+            // Count z variables before z_ik
+            for (unsigned int ii = 0; ii < i; ii++) {
+                col_index += (n - ii); // Add all z_{ii,k} for ii < i
+            }
+            // Add offset for k within block for this i
+            col_index += (k - i);
+            
+            ia[idx] = row;
+            ja[idx] = (int)col_index + 1; // Convert to 1-based
+            ar[idx] = 1.0; // Coefficient = 1 for z_ik
+            idx++;
+        }
+        
+        // Add coefficient for y_i (negative M_i)
+        int col_y = (int)i + 1; // 1-based column index for y_i
+        ia[idx] = row;
+        ja[idx] = col_y;
+        ar[idx] = -M_i; // Coefficient = -M_i for y_i
+        idx++;
+    }
+    
+    
+    // LOAD MATRIX AND SOLVE
+    int nnz_used = idx - 1;
+    glp_load_matrix(m, nnz_used, ia, ja, ar);
+    
+    // Write LP to file for debugging
+    glp_write_lp(m, NULL, "debug_model_form2.lp");
+    
+    // Set up MIP parameters and solve
+    glp_iocp parm;
+    glp_init_iocp(&parm);
+    parm.presolve = GLP_ON;
+    parm.msg_lev = GLP_MSG_ON;
+    // parm.tm_lim = 0; // No time limit
+    
+    int err = glp_intopt(m, &parm);
+    if (err != 0) {
+        fprintf(stderr, "glp_intopt returned error %d\n", err);
+        glp_delete_prob(m);
+        free(ia); free(ja); free(ar);
+        return 0;
+    }
+    
+    // RETRIEVE AND DISPLAY SOLUTION
+    double obj = glp_mip_obj_val(m);
+    printf("Optimal objective (Formulation 2) = %.6f\n", obj);
+    
+    // Display y_i values
+    printf("Setup variables (y_i):\n");
+    for (unsigned int i = 0; i < n; i++) {
+        int col = (int)i + 1;
+        double yv = glp_mip_col_val(m, col);
+        printf("  y_%u = %.0f\n", i, round(yv));
+    }
+    
+    // Display z_ik values (only non-zero ones)
+    printf("\nProduction variables (z_ik) with non-zero values:\n");
+    unsigned int z_index_display = n;
+    for (unsigned int i = 0; i < n; i++) {
+        for (unsigned int k = i; k < n; k++) {
+            int col = (int)z_index_display + 1;
+            double zv = glp_mip_col_val(m, col);
+            if (zv > 1e-6) { // Show non-zero values
+                printf("  z_%u_%u = %.6f\n", i, k, zv);
+            }
+            z_index_display++;
+        }
+    }
+    
+    // CLEANUP
+    glp_delete_prob(m);
+    free(ia); free(ja); free(ar);
+    return 1;
+}
