@@ -9,6 +9,7 @@
 #include <string.h>
 #include <math.h>
 #include <glpk.h>
+#include <float.h>
 
 // ---------------------------------------------------------------------------
 // Question 1.2 : Function to read data from an instance file
@@ -494,4 +495,161 @@ int solve_uls_form2(unsigned int n, int *d, int *f, int *p, int *h) {
     glp_delete_prob(m);
     free(ia); free(ja); free(ar);
     return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic programming approach for ULS (Question 1.4)
+
+int f0(unsigned int n, int* d, int* f, int* p, int* h, double **Y, double **X, double **S, double *objval) {
+    
+    if (n == 0) return -1;
+    
+    // Allocate DP tables
+    // G[t] = minimum cost from period t to the end (t = 0..n)
+    // G[n] = 0 (no periods left)
+    double *G = (double*)malloc((n+1) * sizeof(double));
+    
+    // next[t] = the period after the last one covered by production at t
+    // if we produce at t to cover t..(next[t]-1)
+    int *next = (int*)malloc(n * sizeof(int));
+    
+    if (!G || !next) {
+        fprintf(stderr, "malloc fail\n");
+        free(G); free(next);
+        return -2;
+    }
+    
+    // Precompute prefix sums for efficient calculation
+    // prefD[k] = sum_{i=0}^{k-1} d[i] (so prefD[0]=0, prefD[1]=d[0], etc.)
+    // prefH is similar for holding costs
+    long *prefD = (long*)malloc((n+1) * sizeof(long));
+    long *prefH = (long*)malloc((n+1) * sizeof(long));
+    
+    if (!prefD || !prefH) {
+        fprintf(stderr, "malloc fail\n");
+        free(G); free(next); free(prefD); free(prefH);
+        return -3;
+    }
+    
+    prefD[0] = 0;
+    prefH[0] = 0;
+    for (unsigned int i = 1; i <= n; ++i) {
+        prefD[i] = prefD[i-1] + d[i-1];  // Note: d[i-1] because d is 0-based
+        prefH[i] = prefH[i-1] + h[i-1];  // Note: h[i-1] because h is 0-based
+    }
+    
+    // DP backward recursion
+    G[n] = 0.0;  // Base case: no periods left
+    
+    for (int t = n-1; t >= 0; t--) {  // t from n-1 down to 0
+        double best = DBL_MAX;
+        int best_j = t;  // By default, produce only for period t
+        
+        for (unsigned int j = t; j < n; ++j) {
+            // Production at t covers demands from t to j
+            
+            // Quantity to produce: sum of demands from t to j
+            long Q = prefD[j+1] - prefD[t];  // demands[t] + ... + demands[j]
+            
+            // Setup cost (if we produce)
+            double setup_cost = (Q > 0) ? (double)f[t] : 0.0;
+            
+            // Production cost
+            double prod_cost = (double)p[t] * (double)Q;
+            
+            // Holding storage cost calculation:
+            // For each period k from t to j, demand d[k] is produced at t
+            // and held for (k-t) periods
+            double hold_cost = 0.0;
+            for (unsigned int k = t; k <= j; ++k) {
+                // Holding cost for demand of period k:
+                // d[k] * (sum of h from t to k-1)
+                if (k > t) {
+                    long hold_periods = prefH[k] - prefH[t];  // h[t] + ... + h[k-1]
+                    hold_cost += (double)d[k] * (double)hold_periods;
+                }
+                // If k == t, no holding cost (used immediately)
+            }
+            
+            // Total cost if we produce at t for periods t..j
+            double total = setup_cost + prod_cost + hold_cost + G[j+1];
+            
+            if (total < best) {
+                best = total;
+                best_j = j;
+            }
+        }
+        
+        G[t] = best;
+        next[t] = best_j + 1;  // Next period to consider
+    }
+    
+    // Allocate output arrays (0-based, size n)
+    *Y = (double*)calloc(n, sizeof(double));
+    *X = (double*)calloc(n, sizeof(double));
+    *S = (double*)calloc(n, sizeof(double));
+    
+    if (!(*Y) || !(*X) || !(*S)) {
+        fprintf(stderr, "calloc fail\n");
+        free(G); free(next); free(prefD); free(prefH);
+        return -4;
+    }
+    
+    // Reconstruct solution
+    unsigned int t = 0;
+    double inventory = 0.0;
+    
+    while (t < n) {
+        int j = next[t] - 1;  // Last period covered by production at t
+        
+        if (j >= (int)t) {  // We produce at t
+            (*Y)[t] = 1.0;
+            
+            // Calculate production quantity
+            long Q = prefD[j+1] - prefD[t];
+            (*X)[t] = (double)Q;
+            
+            // Update inventory for each period covered
+            double current_production = (double)Q;
+            for (unsigned int k = t; k <= (unsigned int)j; ++k) {
+                // Satisfy demand for period k
+                current_production -= d[k];
+                inventory = current_production;
+                (*S)[k] = inventory;
+            }
+            
+            t = j + 1;  // Jump to next uncovered period
+        } else {
+            // No production at t (shouldn't happen in optimal solution)
+            (*Y)[t] = 0.0;
+            (*X)[t] = 0.0;
+            
+            // Carry over inventory
+            if (t > 0) {
+                inventory = (*S)[t-1] - d[t];
+                if (inventory < 0) inventory = 0.0;
+                (*S)[t] = inventory;
+            }
+            
+            t++;
+        }
+    }
+    
+    // Calculate objective value from the solution
+    *objval = 0.0;
+    for (unsigned int i = 0; i < n; ++i) {
+        if ((*Y)[i] > 0.5) {  // Setup cost if we produce
+            *objval += (double)f[i];
+        }
+        *objval += (double)p[i] * (*X)[i];  // Production cost
+        *objval += (double)h[i] * (*S)[i];  // Storage cost
+    }
+    
+    // Free temporary arrays
+    free(G);
+    free(next);
+    free(prefD);
+    free(prefH);
+    
+    return 0;
 }
